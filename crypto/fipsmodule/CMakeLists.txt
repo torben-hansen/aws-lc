@@ -587,8 +587,12 @@ if(FIPS_STATIC)
   # See awslc_bcm_visibility.h. Link-time optimisation would defer code
   # generation past the point where the module is hashed, so it is disabled for
   # the module.
+  # -include and its argument are two separate options: a SHELL: prefix inside a
+  # generator expression is passed through literally by older CMake, and the
+  # space it splits on would also split a source path that contains spaces.
   target_compile_options(bcm_library PRIVATE
-    "$<$<COMPILE_LANGUAGE:C>:SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/awslc_bcm_visibility.h>"
+    "$<$<COMPILE_LANGUAGE:C>:-include>"
+    "$<$<COMPILE_LANGUAGE:C>:${CMAKE_CURRENT_SOURCE_DIR}/awslc_bcm_visibility.h>"
     "$<$<COMPILE_LANGUAGE:C>:-fno-lto>")
   set_target_properties(bcm_library PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
 
@@ -598,6 +602,13 @@ if(FIPS_STATIC)
      CMAKE_C_COMPILER_VERSION VERSION_GREATER_EQUAL "14" AND
      ARCH STREQUAL "x86_64")
     target_compile_options(bcm_library PRIVATE $<$<COMPILE_LANGUAGE:C>:-fno-tree-slp-vectorize>)
+  endif()
+
+  # On aarch64 the stack protector loads __stack_chk_guard through the GOT, and
+  # bcm_static_symbols rejects GOT relocations in the hashed region. x86-64
+  # reads the guard from %fs:0x28 and needs no change.
+  if(ARCH STREQUAL "aarch64")
+    target_compile_options(bcm_library PRIVATE $<$<COMPILE_LANGUAGE:C>:-fno-stack-protector>)
   endif()
 
   go_executable(bcm_static_symbols
@@ -670,7 +681,9 @@ if(FIPS_STATIC)
 
   # bcm_hashunset.o may contain relocations in the hashed region, just
   # link-independent ones, which |ld -r| does not evaluate. Link a sample shared
-  # object to evaluate them before computing the hash.
+  # object to evaluate them before computing the hash. fips_sample.ver binds
+  # every symbol locally so that the linker resolves each reference the way the
+  # final static link will; see the comment in that file.
   set(BCM_SAMPLE_LINK_FLAGS "")
   if(CMAKE_C_COMPILER_TARGET)
     list(APPEND BCM_SAMPLE_LINK_FLAGS "--target=${CMAKE_C_COMPILER_TARGET}")
@@ -680,8 +693,10 @@ if(FIPS_STATIC)
     OUTPUT bcm_relocated.so
     COMMAND ${CMAKE_C_COMPILER} ${BCM_SAMPLE_LINK_FLAGS} ${BCM_SAMPLE_C_FLAGS}
             -shared -nostdlib -Wl,--no-undefined
+            "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/fips_sample.ver"
             -o bcm_relocated.so bcm_hashunset.o bcm_sample_defs.S
     DEPENDS bcm_hashunset.o bcm_sample_defs.S
+            ${CMAKE_CURRENT_SOURCE_DIR}/fips_sample.ver
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
     COMMAND_EXPAND_LISTS
   )

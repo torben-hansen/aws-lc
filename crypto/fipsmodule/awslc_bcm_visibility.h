@@ -21,12 +21,15 @@
 // include/openssl/base.h sets to "protected" in the module: still exported from
 // any shared object that libcrypto.a is linked into, but not preemptable.
 
-#if !defined(AWSLC_FIPS_STATIC_MODULE)
-#error "awslc_bcm_visibility.h is only for the static FIPS module build"
-#endif
+// Outside the static FIPS module this header does nothing. It must stay inert
+// rather than #error, because util/read_public_symbols preprocesses every header
+// under crypto/ that mentions OPENSSL_EXPORT, including the comment above.
+#if defined(AWSLC_FIPS_STATIC_MODULE)
 
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC visibility push(hidden)
 #else
 #error "The static FIPS module requires GCC or Clang"
 #endif
+
+#endif  // AWSLC_FIPS_STATIC_MODULE

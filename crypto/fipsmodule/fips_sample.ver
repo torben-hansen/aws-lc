@@ -1,0 +1,10 @@
+/* Version script for the throwaway bcm_relocated.so, which exists only so that
+ * the linker evaluates the module's link-independent relocations before the
+ * hash is computed. Binding every symbol locally keeps it out of .dynsym, so
+ * the linker resolves each reference directly, the way the final static link
+ * does. Without this, GNU ld refuses PC-relative relocations against the
+ * module's protected (OPENSSL_EXPORT) symbols when the output is a shared
+ * object. */
+{
+  local: *;
+};
