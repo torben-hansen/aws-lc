@@ -26,6 +26,16 @@
 // the GOT, or contains absolute or TLS relocations: those cannot be fixed by a
 // redirector and must be fixed in the source.
 //
+// -redirect also handles the module's own public API. The compiler marks each
+// OPENSSL_EXPORT function protected, and GNU ld refuses a PC-relative
+// relocation against a protected symbol when the output is a shared object, so
+// a consumer that links libcrypto.a into a .so cannot link at all. For each
+// such function the mode renames the definition, emits a thunk under the
+// original name into the unhashed support section with default visibility, and
+// lists the renamed definition in an objcopy --localize-symbols file that is
+// applied after the partial link. The module's own references then reach a
+// local symbol, and the public ABI is unchanged apart from one jump.
+//
 // -verify inspects the partially-linked module and fails unless every
 // relocation inside the hashed region targets the module's own .text section.
 // It also emits definitions for the module's undefined symbols so that a
@@ -65,6 +75,14 @@ const (
 	textHashSymbol   = "BORINGSSL_bcm_text_hash"
 	bssGetSuffix     = "_bss_get"
 	bssGetImplSuffix = "_bss_get_impl"
+	// implPrefix is prepended to the name of each OPENSSL_EXPORT function the
+	// module defines. The compiler marks those symbols protected, and GNU ld
+	// refuses a PC-relative relocation against a protected symbol when the
+	// output is a shared object, which breaks every consumer that links
+	// libcrypto.a into one. Renaming the definition moves the module's own
+	// references onto a name that objcopy then makes local, and a thunk under
+	// the original name, outside the hashed region, keeps the public ABI.
+	implPrefix = "AWSLC_bcm_impl_"
 	// sttGNUIFunc is elf.STT_GNU_IFUNC, which debug/elf gained later than the
 	// oldest Go release AWS-LC's CI builds with.
 	sttGNUIFunc elf.SymType = 10
@@ -358,7 +376,7 @@ func (e errorList) err() error {
 	return errors.New(msg)
 }
 
-func doRedirect(inPath, asmPath, symsPath, externRSP string) error {
+func doRedirect(inPath, asmPath, symsPath, localizePath, externRSP string) error {
 	objs, err := readObjects(inPath)
 	if err != nil {
 		return err
@@ -380,6 +398,10 @@ func doRedirect(inPath, asmPath, symsPath, externRSP string) error {
 
 	// Collect the module's global symbol definitions.
 	defined := make(map[string]string)
+	// exported holds the module's OPENSSL_EXPORT functions, which the compiler
+	// marks protected. They are renamed and re-exported through a thunk; see
+	// the comment above implPrefix.
+	exported := make(map[string]struct{})
 	for _, obj := range objs {
 		if obj.file.Machine != machine {
 			return fmt.Errorf("%s: mixed machine types", obj.name)
@@ -411,7 +433,15 @@ func doRedirect(inPath, asmPath, symsPath, externRSP string) error {
 			if bind == elf.STB_WEAK {
 				errs.add("%s: weak definition of %q; the FIPS module may not contain weak definitions because they can be replaced at link time", obj.name, sym.Name)
 			}
-			if vis := elf.ST_VISIBILITY(sym.Other); vis != elf.STV_HIDDEN && vis != elf.STV_PROTECTED {
+			switch vis := elf.ST_VISIBILITY(sym.Other); vis {
+			case elf.STV_HIDDEN:
+			case elf.STV_PROTECTED:
+				if elf.ST_TYPE(sym.Info) == elf.STT_FUNC {
+					exported[sym.Name] = struct{}{}
+				} else {
+					errs.add("%s: %q is OPENSSL_EXPORT data defined in the FIPS module; only functions can be re-exported through a thunk, so this definition must move outside the module", obj.name, sym.Name)
+				}
+			default:
 				errs.add("%s: %q has default visibility; symbols defined in the FIPS module must be hidden or protected so references to them are not preemptable", obj.name, sym.Name)
 			}
 			if prev, ok := defined[sym.Name]; ok {
@@ -553,18 +583,26 @@ func doRedirect(inPath, asmPath, symsPath, externRSP string) error {
 	for _, name := range names {
 		stub := redirectorPrefix + name
 		fmt.Fprintf(&syms, "%s %s\n", name, stub)
-		fmt.Fprintf(&asm, "\n.type %s, %%function\n.globl %s\n.hidden %s\n", stub, stub, stub)
-		if machine == elf.EM_AARCH64 {
-			// BTI c, which is a NOP on cores without BTI. The stub may be
-			// the target of an indirect call because the module's
-			// references to |name|, including its address, are renamed.
-			fmt.Fprintf(&asm, ".p2align 2\n%s:\n.cfi_startproc\n\thint #34\n\tb %s\n.cfi_endproc\n", stub, redirects[name])
-		} else {
-			// ENDBR64, which is a NOP on CPUs without CET, for the same
-			// reason.
-			fmt.Fprintf(&asm, ".p2align 4\n%s:\n.cfi_startproc\n\t.byte 0xf3,0x0f,0x1e,0xfa\n\tjmp %s@PLT\n.cfi_endproc\n", stub, redirects[name])
-		}
-		fmt.Fprintf(&asm, ".size %s, .-%s\n", stub, stub)
+		writeThunk(&asm, machine, stub, redirects[name], true)
+	}
+
+	// The module's OPENSSL_EXPORT functions. Their definitions are renamed to
+	// hidden-by-rename internal names, so that the module's own references to
+	// them resolve locally, and the public name becomes a thunk here, outside
+	// the hashed region, with default visibility so that it can be referenced
+	// from a shared object the module is linked into.
+	var exportedNames []string
+	for name := range exported {
+		exportedNames = append(exportedNames, name)
+	}
+	sort.Strings(exportedNames)
+	var localize bytes.Buffer
+	localize.WriteString("# Generated by util/fipstools/bcm_static_symbols. Do not edit.\n")
+	for _, name := range exportedNames {
+		impl := implPrefix + name
+		fmt.Fprintf(&syms, "%s %s\n", name, impl)
+		fmt.Fprintf(&localize, "%s\n", impl)
+		writeThunk(&asm, machine, name, impl, false)
 	}
 
 	// The expected integrity hash. It is placed after
@@ -581,7 +619,31 @@ func doRedirect(inPath, asmPath, symsPath, externRSP string) error {
 	if err := os.WriteFile(asmPath, asm.Bytes(), 0644); err != nil {
 		return err
 	}
+	if err := os.WriteFile(localizePath, localize.Bytes(), 0644); err != nil {
+		return err
+	}
 	return os.WriteFile(symsPath, syms.Bytes(), 0644)
+}
+
+// writeThunk writes a function named name that jumps to target. hidden is set
+// for a redirector stub, which only the module itself reaches, and clear for
+// the public name of a module function, which a shared object the module is
+// linked into must be able to reference.
+func writeThunk(asm *bytes.Buffer, machine elf.Machine, name, target string, hidden bool) {
+	fmt.Fprintf(asm, "\n.type %s, %%function\n.globl %s\n", name, name)
+	if hidden {
+		fmt.Fprintf(asm, ".hidden %s\n", name)
+	}
+	if machine == elf.EM_AARCH64 {
+		// BTI c, which is a NOP on cores without BTI. The thunk may be the
+		// target of an indirect call, because references to |name|, including
+		// its address, are renamed to it.
+		fmt.Fprintf(asm, ".p2align 2\n%s:\n.cfi_startproc\n\thint #34\n\tb %s\n.cfi_endproc\n", name, target)
+	} else {
+		// ENDBR64, which is a NOP on CPUs without CET, for the same reason.
+		fmt.Fprintf(asm, ".p2align 4\n%s:\n.cfi_startproc\n\t.byte 0xf3,0x0f,0x1e,0xfa\n\tjmp %s@PLT\n.cfi_endproc\n", name, target)
+	}
+	fmt.Fprintf(asm, ".size %s, .-%s\n", name, name)
 }
 
 func doVerify(inPath, defsPath string) error {
@@ -711,14 +773,15 @@ func main() {
 	in := flag.String("in", "", "Input archive (-redirect) or object (-verify)")
 	outAsm := flag.String("out-asm", "", "Output assembly for -redirect")
 	outSyms := flag.String("out-syms", "", "Output objcopy --redefine-syms file for -redirect")
+	outLocalize := flag.String("out-localize", "", "Output objcopy --localize-symbols file for -redirect, applied after the partial link")
 	externObjects := flag.String("extern-objects", "", "Response file listing the objects linked alongside the module, used to identify data symbols (-redirect)")
 	outDefs := flag.String("out-defs", "", "Output assembly with sample-link definitions for -verify")
 	flag.Parse()
 
 	var err error
 	switch {
-	case *redirect && !*verify && len(*in) > 0 && len(*outAsm) > 0 && len(*outSyms) > 0:
-		err = doRedirect(*in, *outAsm, *outSyms, *externObjects)
+	case *redirect && !*verify && len(*in) > 0 && len(*outAsm) > 0 && len(*outSyms) > 0 && len(*outLocalize) > 0:
+		err = doRedirect(*in, *outAsm, *outSyms, *outLocalize, *externObjects)
 	case *verify && !*redirect && len(*in) > 0 && len(*outDefs) > 0:
 		err = doVerify(*in, *outDefs)
 	default:

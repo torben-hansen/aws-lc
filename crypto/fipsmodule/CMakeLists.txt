@@ -530,10 +530,13 @@ if(FIPS_STATIC)
   #     unhashed stub per symbol the module calls but does not define, and the
   #     list of renames that points the module at those stubs. It fails if the
   #     module references data outside of itself.
-  #  3. objcopy --redefine-syms applies the renames.
+  #  3. objcopy --redefine-syms applies the renames, including those that move
+  #     each OPENSSL_EXPORT definition aside so the public name can become a
+  #     thunk outside the hashed region.
   #  4. ld -r -T fips_static.lds places the module, its read-only data, the
-  #     stubs and the boundary symbols in a single .text section:
-  #     bcm_hashunset.o.
+  #     stubs and the boundary symbols in a single .text section, and
+  #     objcopy --localize-symbols then makes the moved-aside definitions
+  #     local: bcm_hashunset.o.
   #  5. bcm_static_symbols -verify checks that every relocation in the hashed
   #     region targets that .text section.
   #  6. bcm_hashunset.o is linked into a throwaway shared object,
@@ -626,12 +629,13 @@ if(FIPS_STATIC)
        CONTENT "$<JOIN:${BCM_EXTERN_OBJECTS},\n>\n")
 
   add_custom_command(
-    OUTPUT bcm_redirectors.S bcm_redefine_syms.txt
+    OUTPUT bcm_redirectors.S bcm_redefine_syms.txt bcm_localize_syms.txt
     COMMAND ./bcm_static_symbols -redirect
             -in $<TARGET_FILE:bcm_library>
             -extern-objects bcm_extern_objects.rsp
             -out-asm bcm_redirectors.S
             -out-syms bcm_redefine_syms.txt
+            -out-localize bcm_localize_syms.txt
     DEPENDS
     bcm_library
     bcm_static_symbols
@@ -657,16 +661,26 @@ if(FIPS_STATIC)
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
   )
 
+  # The implementations of the module's OPENSSL_EXPORT functions are made local
+  # after the partial link, not before it: the thunks in bcm_redirectors.o that
+  # carry the public names have to be able to reference them while they are
+  # still global. Once local, the module's references to them cannot be
+  # preempted, which is what GNU ld requires of a PC-relative relocation in a
+  # shared object.
   add_custom_command(
     OUTPUT bcm_hashunset.o
     COMMAND ${CMAKE_LINKER} -r -T ${CMAKE_CURRENT_SOURCE_DIR}/fips_static.lds
-            -o bcm_hashunset.o
+            -o bcm_linked.o
             $<TARGET_OBJECTS:bcm_redirectors>
             --whole-archive libbcm_library_redirected.a --no-whole-archive
+    COMMAND ${CMAKE_OBJCOPY} --localize-symbols=bcm_localize_syms.txt
+            bcm_linked.o bcm_hashunset.o
+    BYPRODUCTS bcm_linked.o
     DEPENDS
     bcm_redirectors
     $<TARGET_OBJECTS:bcm_redirectors>
     libbcm_library_redirected.a
+    bcm_localize_syms.txt
     ${CMAKE_CURRENT_SOURCE_DIR}/fips_static.lds
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
     COMMAND_EXPAND_LISTS

@@ -4,7 +4,9 @@
 package main
 
 import (
+	"bytes"
 	"debug/elf"
+	"strings"
 	"testing"
 )
 
@@ -71,5 +73,69 @@ func TestClassifyAArch64(t *testing.T) {
 		if got := classify(elf.EM_AARCH64, &r, nil); got != want {
 			t.Errorf("classify(%s) = %d, want %d", typ, got, want)
 		}
+	}
+}
+
+func TestWriteThunk(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		machine         elf.Machine
+		hidden          bool
+		wantContains    []string
+		wantNotContains []string
+	}{
+		{
+			name:    "x86-64 redirector stub is hidden",
+			machine: elf.EM_X86_64,
+			hidden:  true,
+			wantContains: []string{
+				".globl AWSLC_bcm_redirector_malloc\n",
+				".hidden AWSLC_bcm_redirector_malloc\n",
+				"jmp malloc@PLT",
+				".byte 0xf3,0x0f,0x1e,0xfa", // ENDBR64
+			},
+		},
+		{
+			name:    "x86-64 public thunk is not hidden",
+			machine: elf.EM_X86_64,
+			hidden:  false,
+			wantContains: []string{
+				".globl AWSLC_bcm_redirector_malloc\n",
+				"jmp malloc@PLT",
+			},
+			// A protected or hidden public name is exactly what GNU ld
+			// rejects a PC-relative relocation against in a shared object.
+			wantNotContains: []string{".hidden", ".protected"},
+		},
+		{
+			name:    "aarch64 branches instead of jumping",
+			machine: elf.EM_AARCH64,
+			hidden:  false,
+			wantContains: []string{
+				"\tb malloc\n",
+				"hint #34", // BTI c
+				".p2align 2",
+			},
+			wantNotContains: []string{".hidden", "jmp"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			writeThunk(&buf, tc.machine, "AWSLC_bcm_redirector_malloc", "malloc", tc.hidden)
+			got := buf.String()
+			for _, want := range tc.wantContains {
+				if !strings.Contains(got, want) {
+					t.Errorf("output is missing %q:\n%s", want, got)
+				}
+			}
+			for _, unwanted := range tc.wantNotContains {
+				if strings.Contains(got, unwanted) {
+					t.Errorf("output unexpectedly contains %q:\n%s", unwanted, got)
+				}
+			}
+			if !strings.Contains(got, ".type AWSLC_bcm_redirector_malloc, %function") {
+				t.Errorf("output is missing the symbol type:\n%s", got)
+			}
+		})
 	}
 }
